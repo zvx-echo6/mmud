@@ -32,7 +32,7 @@ STAT_NAMES = ["POW", "DEF", "SPD"]
 
 # XP curve tuned for 30-day epoch — compressed so early levels come faster
 # Levels 1-4: days 1-3, Levels 5-7: days 4-10, Levels 8-10: days 11-30
-XP_PER_LEVEL = [0, 60, 150, 300, 550, 900, 1400, 2100, 3200, 4800]
+XP_PER_LEVEL = [0, 75, 200, 400, 800, 1400, 2200, 3200, 4500, 6000]
 
 GEAR_SLOTS = ["weapon", "armor", "trinket"]
 ITEM_TIERS = 6                # Tier 6 = endgame loot drops only

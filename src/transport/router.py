@@ -15,7 +15,7 @@ import logging
 import random
 import sqlite3
 import time
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from config import (
     DCRG_REJECTION,
@@ -30,6 +30,9 @@ from src.models import player as player_model
 from src.systems.npc_conversation import NPCConversationHandler
 from src.transport.meshtastic import MeshMessage, MeshTransport
 from src.transport.message_logger import log_message
+
+if TYPE_CHECKING:
+    from src.transport.reliable import ReliableDelivery
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,7 @@ class NodeRouter:
         self.npc_handler = npc_handler
         self.transports: dict[str, MeshTransport] = transports or {}
         self._own_node_ids: set[str] = set()
+        self.reliable: Optional["ReliableDelivery"] = None
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -98,8 +102,13 @@ class NodeRouter:
         if msg.sender_id in self._own_node_ids:
             return
 
+        # Command gating: hold back new commands while awaiting ACK
+        # DCRG rejections bypass gating (not critical messages)
         node_config = MESH_NODES.get(node_name, {})
         role = node_config.get("role", "")
+        if role != "broadcast" and self.reliable and self.reliable.is_awaiting_ack(msg.sender_id):
+            self.reliable.gate_command(node_name, msg)
+            return
 
         try:
             if role == "game":
@@ -124,16 +133,6 @@ class NodeRouter:
 
     def _handle_embr(self, msg: MeshMessage) -> None:
         """Handle a message on the EMBR (game) node."""
-        # Check for unacked previous response — resend before new command
-        transport = self.transports.get("EMBR")
-        if transport:
-            unacked = transport.get_unacked_for(msg.sender_id)
-            if unacked:
-                logger.info(
-                    f"Resending unacked to {msg.sender_id}: {unacked[:60]}..."
-                )
-                transport.send_dm(msg.sender_id, unacked)
-
         # Detect register vs command by checking if player has a session
         player = player_model.get_player_by_session(self.conn, msg.sender_id)
         is_register = player is None
@@ -165,9 +164,12 @@ class NodeRouter:
                 recipient_id=msg.sender_id, player_id=player_id,
             )
 
-            transport = self.transports.get("EMBR")
-            if transport:
-                transport.send_dm(msg.sender_id, response)
+            if self.reliable:
+                self.reliable.send_reliable("EMBR", msg.sender_id, response)
+            else:
+                transport = self.transports.get("EMBR")
+                if transport:
+                    transport.send_dm(msg.sender_id, response)
 
         # Drain NPC greeting DM queue (populated by engine)
         self._drain_npc_dm_queue(player_id)
@@ -254,17 +256,6 @@ class NodeRouter:
 
     def _handle_npc(self, node_name: str, npc: str, msg: MeshMessage) -> None:
         """Handle a message on an NPC node."""
-        # Check for unacked previous response — resend before new command
-        transport = self.transports.get(node_name)
-        if transport:
-            unacked = transport.get_unacked_for(msg.sender_id)
-            if unacked:
-                logger.info(
-                    f"Resending unacked to {msg.sender_id} on {node_name}: "
-                    f"{unacked[:60]}..."
-                )
-                transport.send_dm(msg.sender_id, unacked)
-
         # Log inbound
         log_message(
             self.conn, node_name, "inbound", msg.text, "npc_inbound",
@@ -295,6 +286,9 @@ class NodeRouter:
                 metadata=meta if meta else None,
             )
 
-            transport = self.transports.get(node_name)
-            if transport:
-                transport.send_dm(msg.sender_id, response)
+            if self.reliable:
+                self.reliable.send_reliable(node_name, msg.sender_id, response)
+            else:
+                transport = self.transports.get(node_name)
+                if transport:
+                    transport.send_dm(msg.sender_id, response)

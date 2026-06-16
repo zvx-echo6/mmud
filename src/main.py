@@ -52,6 +52,7 @@ from src.systems.npc_conversation import NPCConversationHandler
 from src.transport.broadcast_drain import BroadcastDrain
 from src.transport.meshtastic import MeshMessage, MeshTransport
 from src.transport.message_logger import log_message, prune_old_logs
+from src.transport.reliable import ReliableDelivery
 from src.transport.router import NodeRouter
 
 logger = logging.getLogger(__name__)
@@ -278,6 +279,12 @@ def _run_watchdog(
                     new_transport = _connect_node(name, cfg["connection"], channel)
                     router.register_transport(name, new_transport)
                     router.wire_callbacks()
+                    # Wire ACK/NAK callbacks for reliable delivery
+                    if router.reliable:
+                        new_transport.set_ack_callbacks(
+                            on_ack=router.reliable.on_ack,
+                            on_nak=router.reliable.on_nak,
+                        )
                     if name == "DCRG":
                         drain.set_transport(new_transport)
                     logger.info(
@@ -314,6 +321,12 @@ def _run_watchdog(
                     )
                     # Re-wire all callbacks (pubsub state may be stale)
                     router.wire_callbacks()
+                    # Re-wire ACK/NAK callbacks for reliable delivery
+                    if router.reliable:
+                        transport.set_ack_callbacks(
+                            on_ack=router.reliable.on_ack,
+                            on_nak=router.reliable.on_nak,
+                        )
 
                     # Re-attach DCRG to broadcast drain
                     if name == "DCRG":
@@ -397,6 +410,10 @@ def main():
 
     # Initialize router
     router = NodeRouter(engine, npc_handler)
+
+    # Initialize reliable delivery (ACK-driven retries + command gating)
+    reliable = ReliableDelivery(router, lambda name: router.transports.get(name))
+    router.reliable = reliable
 
     # Determine mode: 6-node (DB-first, env fallback) or single-node (--connection)
     active_nodes = _load_node_configs_from_db(conn)
@@ -494,6 +511,8 @@ def main():
         while not stop_event.is_set():
             # Periodic session cleanup
             npc_handler.sessions.cleanup()
+            # Check ACK-driven retries
+            reliable.check_retries()
             # Check for wall-clock day tick
             last_tick_date = _check_day_tick(conn, last_tick_date)
             stop_event.wait(5)
@@ -524,6 +543,14 @@ def _start_multi_node(
 
     # Wire message callbacks
     router.wire_callbacks()
+
+    # Wire ACK/NAK callbacks for reliable delivery
+    if router.reliable:
+        for name, transport in router.transports.items():
+            transport.set_ack_callbacks(
+                on_ack=router.reliable.on_ack,
+                on_nak=router.reliable.on_nak,
+            )
 
     connected = list(router.transports.keys())
     logger.info(f"Connected nodes: {', '.join(connected)}")

@@ -149,10 +149,13 @@ def _room_hints(player_class: str) -> list[str]:
     return hints
 
 
-def _combat_hint(player_class: str) -> str:
+def _combat_hint(player_class: str, level: int = 0) -> str:
     """Return compact combat command hints including class ability."""
     ability_hints = {"warrior": " CH)rg", "rogue": " SN)eak", "caster": " CA)st"}
-    return "F)ight FL)ee" + ability_hints.get(player_class, "")
+    hint = "F)ight FL)ee" + ability_hints.get(player_class, "")
+    if level <= 2:
+        hint += " [Tip:FLEE if low HP]"
+    return hint
 
 
 def _monster_tag(monster: dict, conn: sqlite3.Connection = None) -> str:
@@ -461,7 +464,7 @@ def action_move(conn: sqlite3.Connection, player: dict, args: list[str]) -> str:
                 monster = world_data.get_monster(conn, monster["id"])
             world_mgr.enter_combat(conn, player["id"], monster["id"])
             tag = _monster_tag(monster, conn)
-            hint = _combat_hint(player["class"])
+            hint = _combat_hint(player["class"], player["level"])
             desc = transition + f" {tag}{monster['name']} blocks your path! {hint}"
             return fmt_room(room["name"], desc, exit_dirs)
         return fmt_room(room["name"], transition, exit_dirs, _room_hints(player["class"]))
@@ -478,7 +481,7 @@ def action_move(conn: sqlite3.Connection, player: dict, args: list[str]) -> str:
             monster = world_data.get_monster(conn, monster["id"])
         world_mgr.enter_combat(conn, player["id"], monster["id"])
         tag = _monster_tag(monster, conn)
-        hint = _combat_hint(player["class"])
+        hint = _combat_hint(player["class"], player["level"])
         desc = room["description_short"] + f" {tag}{monster['name']} blocks your path! {hint}"
         return fmt_room(room["name"], desc, exit_dirs)
 

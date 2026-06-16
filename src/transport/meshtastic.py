@@ -14,10 +14,8 @@ import logging
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Optional
-
-from config import MSG_CHAR_LIMIT
 
 logger = logging.getLogger(__name__)
 
@@ -32,15 +30,6 @@ class MeshMessage:
     channel: int          # Channel index
 
 
-@dataclass
-class PendingMessage:
-    """Outbound DM awaiting delivery confirmation."""
-    dest_id: str
-    text: str
-    sent_at: float
-    retry_count: int = 0
-
-
 class MeshTransport:
     """Meshtastic device interface for MMUD.
 
@@ -53,9 +42,8 @@ class MeshTransport:
     A health monitor thread periodically checks the connection and
     triggers auto-reconnect on failure.
 
-    Outbound DMs are tracked for delivery. If a message is not
-    acknowledged within ACK_TIMEOUT seconds, it is resent with a
-    retry tag ([R1], [R2], ...) when the player's next command arrives.
+    ACK-driven delivery is handled by ReliableDelivery (reliable.py)
+    via send_dm_tracked() and ACK/NAK callbacks.
     """
 
     # Minimum seconds between sends. LONG_FAST airtime ~1.5s per message
@@ -66,11 +54,6 @@ class MeshTransport:
     HEARTBEAT_INTERVAL = 30.0   # Seconds between connection health checks
     RECONNECT_DELAY = 5.0       # Seconds to wait before each reconnect attempt
     MAX_RECONNECT_ATTEMPTS = 10
-
-    # ACK tracking settings
-    ACK_TIMEOUT = 60.0          # Seconds before a message is considered unacked
-    MAX_RETRIES = 5             # Stop retrying after this many attempts
-    PENDING_EXPIRE = 300.0      # Seconds before stale pending entries are cleaned up
 
     def __init__(self, connection_string: str, channel: int = 0):
         """Initialize transport.
@@ -92,7 +75,14 @@ class MeshTransport:
         self._stop_event = threading.Event()
         self._last_send_time: float = 0.0
         self._subscribed: bool = False
-        self._pending_acks: dict[str, PendingMessage] = {}  # dest_id → last unacked msg
+        self._request_id_counter: int = 0
+        self._request_id_lock = threading.Lock()
+        # Callbacks for ACK/NAK from ReliableDelivery
+        self._on_ack_callback: Optional[Callable[[int], None]] = None
+        self._on_nak_callback: Optional[Callable[[int], None]] = None
+        # Maps meshtastic packet ID → our request_id for ACK correlation
+        self._packet_to_request: dict[int, int] = {}
+        self._packet_map_lock = threading.Lock()
 
     def connect(self) -> None:
         """Connect to the Meshtastic device."""
@@ -219,6 +209,31 @@ class MeshTransport:
             return
         self._send_queue.put(("dm", dest_id, text))
 
+    def send_dm_tracked(self, dest_id: str, text: str) -> Optional[int]:
+        """Queue a DM for sending and return a request ID for ACK correlation.
+
+        Like send_dm() but returns an integer request_id that can be
+        matched against ACK/NAK callbacks from ReliableDelivery.
+
+        The request_id is assigned immediately (monotonic counter) and
+        the actual meshtastic packet ID is updated when the message is
+        sent from the queue. ReliableDelivery correlates via this ID.
+
+        Args:
+            dest_id: Destination node ID.
+            text: Message text.
+
+        Returns:
+            Integer request_id for ACK tracking, or None if not connected.
+        """
+        if not self._connected:
+            logger.error("Not connected — cannot send tracked DM")
+            return None
+
+        request_id = self._next_request_id()
+        self._send_queue.put(("dm_tracked", dest_id, text, request_id))
+        return request_id
+
     def send_broadcast(self, text: str, channel: Optional[int] = None) -> None:
         """Queue a broadcast message for sending.
 
@@ -339,6 +354,49 @@ class MeshTransport:
         self._interface.localNode.writeConfig("lora")
         logger.info(f"LoRa config updated: {kwargs}")
 
+    def set_ack_callbacks(
+        self,
+        on_ack: Callable[[int], None],
+        on_nak: Callable[[int], None],
+    ) -> None:
+        """Register ACK/NAK callbacks for ReliableDelivery.
+
+        Args:
+            on_ack: Called with request_id when an ACK is received.
+            on_nak: Called with request_id when a NAK is received.
+        """
+        self._on_ack_callback = on_ack
+        self._on_nak_callback = on_nak
+
+    def _next_request_id(self) -> int:
+        """Generate a monotonically increasing request ID."""
+        with self._request_id_lock:
+            self._request_id_counter += 1
+            return self._request_id_counter
+
+    def _make_ack_handler(self, request_id: int):
+        """Create a meshtastic onResponse callback for ACK/NAK tracking.
+
+        The meshtastic library calls this with the response packet.
+        decoded.routing.errorReason == NONE means ACK, anything else is NAK.
+        """
+        def onAckNak(packet):
+            try:
+                routing = packet.get("decoded", {}).get("routing", {})
+                error_reason = routing.get("errorReason", "")
+                if error_reason == "NONE" or error_reason == "" or error_reason == 0:
+                    # ACK
+                    if self._on_ack_callback:
+                        self._on_ack_callback(request_id)
+                else:
+                    # NAK
+                    logger.debug(f"NAK for request {request_id}: {error_reason}")
+                    if self._on_nak_callback:
+                        self._on_nak_callback(request_id)
+            except Exception as e:
+                logger.error(f"Error in ACK handler for request {request_id}: {e}")
+        return onAckNak
+
     # ── Connection Health & Reconnect ──────────────────────────────────────
 
     def is_healthy(self) -> bool:
@@ -374,19 +432,15 @@ class MeshTransport:
             return False
 
     def _health_loop(self) -> None:
-        """Background thread: periodic housekeeping and dead-socket detection.
+        """Background thread: periodic dead-socket detection.
 
-        Does NOT reconnect — that's the watchdog's job. This thread:
-        1. Expires stale pending ACK entries
-        2. Detects dead sockets and marks _connected = False
+        Does NOT reconnect — that's the watchdog's job. This thread
+        detects dead sockets and marks _connected = False.
         """
         while not self._stop_event.is_set():
             self._stop_event.wait(self.HEARTBEAT_INTERVAL)
             if self._stop_event.is_set():
                 break
-
-            # Clean up stale pending ACK entries
-            self._expire_pending()
 
             if not self._connected or not self._interface:
                 continue
@@ -425,69 +479,33 @@ class MeshTransport:
             self._connected = False
             return False
 
-    # ── ACK Tracking ──────────────────────────────────────────────────────
+    # ── DM Send Helpers ────────────────────────────────────────────────────
 
     def _do_send_dm(self, dest_id: str, text: str) -> None:
-        """Send a DM via the interface and track for ACK.
+        """Send a DM via the interface (fire-and-forget).
 
-        Stores the message as pending for delivery confirmation.
-        Retry-tagged messages ([R1], [R2], ...) and [LOST] notices
-        do not overwrite the pending entry.
+        For ACK-tracked sends, use send_dm_tracked() instead.
         """
         self._interface.sendText(
             text=text, destinationId=dest_id, wantAck=True
         )
-        # Only track non-retry messages as new pending
-        if not text.startswith("[R") and not text.startswith("[LOST]"):
-            self._pending_acks[dest_id] = PendingMessage(
-                dest_id=dest_id, text=text, sent_at=time.time()
-            )
 
-    def get_unacked_for(self, node_id: str) -> Optional[str]:
-        """Check for unacked outbound message to this node.
+    def _do_send_dm_tracked(self, dest_id: str, text: str, request_id: int) -> None:
+        """Send a DM with ACK callback wired for ReliableDelivery.
 
-        Called by the router when a new inbound arrives. Returns:
-        - None if no pending or message is still within ACK window
-          (player sending a new command = implicit ACK).
-        - Tagged retry text "[R1] ..." if message was likely lost.
-        - "[LOST] ..." notice if max retries exhausted.
+        The meshtastic library's sendText returns a packet dict with an 'id'
+        field. We hook the onResponse callback to fire ACK/NAK back to
+        ReliableDelivery.
         """
-        pending = self._pending_acks.get(node_id)
-        if not pending:
-            return None
+        ack_handler = self._make_ack_handler(request_id)
 
-        age = time.time() - pending.sent_at
-        if age < self.ACK_TIMEOUT:
-            # Within ACK window — player sending a new command is implicit ACK
-            del self._pending_acks[node_id]
-            return None
-
-        # Past timeout — message likely lost
-        if pending.retry_count >= self.MAX_RETRIES:
-            logger.warning(
-                f"Max retries reached for {node_id}, dropping: "
-                f"{pending.text[:60]}..."
-            )
-            del self._pending_acks[node_id]
-            return "[LOST] Last response failed to deliver. Send your command again."
-
-        pending.retry_count += 1
-        pending.sent_at = time.time()  # Reset timer for next check
-
-        tag = f"[R{pending.retry_count}] "
-        tagged = tag + pending.text
-        if len(tagged) > MSG_CHAR_LIMIT:
-            tagged = tag + pending.text[:MSG_CHAR_LIMIT - len(tag)]
-
-        return tagged
-
-    def _expire_pending(self) -> None:
-        """Remove stale pending entries older than PENDING_EXPIRE."""
-        now = time.time()
-        expired = [k for k, v in self._pending_acks.items()
-                   if now - v.sent_at > self.PENDING_EXPIRE]
-        for k in expired:
-            del self._pending_acks[k]
+        # sendText supports onResponse for ACK tracking
+        self._interface.sendText(
+            text=text,
+            destinationId=dest_id,
+            wantAck=True,
+            onResponse=ack_handler,
+        )
 
     # ── Send Queue ─────────────────────────────────────────────────────────
 
@@ -495,9 +513,12 @@ class MeshTransport:
         """Background thread: process send queue with inter-message delay."""
         while not self._stop_event.is_set():
             try:
-                msg_type, target, text = self._send_queue.get(timeout=1.0)
+                item = self._send_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
+
+            # Unpack — dm_tracked has 4 elements, others have 3
+            msg_type = item[0]
 
             # Warn on queue buildup
             depth = self._send_queue.qsize()
@@ -514,10 +535,17 @@ class MeshTransport:
 
             # Send with connection recovery
             if msg_type == "dm":
+                target, text = item[1], item[2]
                 success = self._safe_send(
                     lambda t=target, x=text: self._do_send_dm(t, x)
                 )
+            elif msg_type == "dm_tracked":
+                target, text, request_id = item[1], item[2], item[3]
+                success = self._safe_send(
+                    lambda t=target, x=text, r=request_id: self._do_send_dm_tracked(t, x, r)
+                )
             else:
+                target, text = item[1], item[2]
                 success = self._safe_send(
                     lambda t=target, x=text: self._interface.sendText(
                         text=x, channelIndex=t
@@ -527,6 +555,7 @@ class MeshTransport:
             if success:
                 self._last_send_time = time.time()
             else:
+                text = item[2] if len(item) > 2 else "?"
                 logger.error(f"Message dropped after reconnect: {text[:60]}...")
 
             self._send_queue.task_done()

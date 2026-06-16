@@ -370,8 +370,9 @@ class MockTransport:
     def set_message_callback(self, callback):
         self._callback = callback
 
-    def get_unacked_for(self, node_id):
-        return None
+    def send_dm_tracked(self, dest_id, text):
+        self.sent_dms.append((dest_id, text))
+        return 1  # Fake request ID
 
 
 # ── Test Cases ──────────────────────────────────────────────────────────────
